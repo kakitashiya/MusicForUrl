@@ -14,6 +14,8 @@ import {
 } from '../src/security.js';
 import { resolvePlayerSource } from '../src/player.js';
 import { recordPlayEvent, recordRequestEvent, routeKey } from '../src/telemetry.js';
+import { rateLimited } from '../src/request-policy.js';
+import qqmusic from '../../lib/qqmusic.js';
 
 function testEnv() {
   const sqlite = new DatabaseSync(':memory:');
@@ -124,6 +126,41 @@ test('new Worker player authorizes before R2, supports ranges, isolates accounts
   const before = storageReads;
   assert.equal((await worker.fetch(new Request(source.data.mediaUrl), env, ctx)).status, 401);
   assert.equal(storageReads, before);
+  await Promise.all(pending);
+});
+
+test('Netease hash links parse and generate a playable playlist through the Worker', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const { user, token } = await signedInUser(env, 'netease', '1001');
+  await env.DB.prepare(`
+    INSERT INTO playlists (user_id, playlist_id, name, cover, song_count, songs_json, expires_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(user.id, '123456', 'Hash route list', '', 1, JSON.stringify([
+    { id: '555', name: 'Track', artist: 'Artist', duration: 200 },
+  ]), Date.now() + 60000).run();
+  const pending = [];
+  const ctx = { waitUntil(promise) { pending.push(promise); } };
+  const input = 'https://music.163.com/#/playlist?id=123456';
+  const parsed = await worker.fetch(new Request(
+    `https://music.example.test/api/playlist/parse?${new URLSearchParams({ url: input })}`,
+    { headers: { 'x-token': token } },
+  ), env, ctx);
+  assert.equal(parsed.status, 200);
+  assert.equal((await parsed.json()).data.id, '123456');
+
+  const generated = await worker.fetch(new Request('https://music.example.test/api/playlist/generate', {
+    method: 'POST', headers: { 'x-token': token, 'content-type': 'application/json' },
+    body: JSON.stringify({ url: input }),
+  }), env, ctx);
+  assert.equal(generated.status, 200);
+  const { data } = await generated.json();
+  assert.equal(data.playlist.id, '123456');
+  assert.equal(data.playlist.includedCount, 1);
+  const playlist = await worker.fetch(new Request(data.url), env, ctx);
+  assert.equal(playlist.status, 200);
+  const content = await playlist.text();
+  assert.match(content, /#EXTINF:200\.000,Artist - Track/);
+  assert.match(content, /\/555\.mp3\?playlist=123456&hls=1/);
   await Promise.all(pending);
 });
 
@@ -480,12 +517,12 @@ test('cron waits for every purge before publishing refreshed stats', async t => 
       const run = statement.run.bind(statement);
       statement.run = () => new Promise(resolve => releases.push(() => resolve(run())));
     }
-    if (sql.includes('SUM(play_count)')) aggregateReads++;
+    if (sql.includes('COUNT(*) AS songs')) aggregateReads++;
     return statement;
   };
   const tasks = [];
   worker.scheduled({}, env, { waitUntil(task) { tasks.push(task); } });
-  assert.equal(releases.length, 5);
+  assert.equal(releases.length, 6);
   assert.equal(aggregateReads, 0);
   // Keep playback pruning last: the aggregate must not capture its expired row.
   for (const release of releases.slice(1)) release();
@@ -494,7 +531,7 @@ test('cron waits for every purge before publishing refreshed stats', async t => 
   releases[0]();
   await Promise.all(tasks);
   assert.equal(aggregateReads, 1);
-  assert.equal(env.sqlite.prepare("SELECT value FROM site_stats WHERE key = 'plays'").get().value, 0);
+  assert.equal(env.sqlite.prepare('SELECT plays FROM playback_totals').get().plays, 0);
 });
 
 test('cron preserves purge failures and does not refresh partially cleaned stats', async t => {
@@ -506,7 +543,7 @@ test('cron preserves purge failures and does not refresh partially cleaned stats
   env.DB.prepare = sql => {
     const statement = prepare(sql);
     if (sql.startsWith('DELETE FROM qr_sessions')) statement.run = async () => { throw failure; };
-    if (sql.includes('SUM(play_count)')) aggregateReads++;
+    if (sql.includes('COUNT(*) AS songs')) aggregateReads++;
     return statement;
   };
   const tasks = [];
@@ -525,7 +562,7 @@ test('cron logs stats failures without rejecting completed cleanup', async t => 
   t.mock.method(console, 'error', (...args) => errors.push(args));
   env.DB.prepare = sql => {
     const statement = prepare(sql);
-    if (sql.includes('SUM(play_count)')) statement.first = async () => { throw failure; };
+    if (sql.includes('COUNT(*) AS songs')) statement.first = async () => { throw failure; };
     return statement;
   };
   const tasks = [];
@@ -543,6 +580,8 @@ test('recent and top history exclude expired events before the daily cleanup run
   );
   insert.run(user.id, '123', '555', Date.now());
   insert.run(user.id, '456', '666', Date.now() - PLAY_LOG_RETENTION_MS - 10000);
+  await recordPlayback(env, user.id, '123', { id: '555', name: 'Recent' });
+  await recordPlayback(env, user.id, '456', { id: '666', name: 'Expired' }, Date.now() - PLAY_LOG_RETENTION_MS - 10000);
   const headers = { 'x-token': token };
   const recent = await worker.fetch(new Request('https://music.example.test/api/history/recent', { headers }), env, {});
   const recentBody = await recent.json();
@@ -638,6 +677,36 @@ async function seedPlaylist(env, user, playlistId = '123456') {
   ]), Date.now() + 60000).run();
 }
 
+test('real legacy duration reaches all playback surfaces and permanent SQL totals', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close()); env.MUSIC_QUALITY = 'high';
+  const media = new Uint8Array([0xff, 0xfb, 0x90, 0, 1, 2, 3, 4]);
+  t.mock.method(globalThis, 'fetch', async () => new Response(media, {
+    headers: { 'content-type': 'audio/mpeg', 'content-length': String(media.length) },
+  }));
+  for (const [i, surface] of ['player', 'hls', 'redirect'].entries()) {
+    const { user } = await signedInUser(env, 'netease', `duration-surface-${i}`);
+    const id = String(9870 + i);
+    await seedPlaylist(env, user, id); // legacy array, known 200 seconds
+    const key = await sha256Hex(`netease:${user.id}:555:high`);
+    await env.DB.prepare('INSERT INTO song_sources VALUES (?, ?, ?)').bind(key, JSON.stringify({
+      url: 'https://m1.music.126.net/duration.mp3', quality: 'high', format: 'mp3', bitrate: 320000,
+      expiresAt: Date.now() + 60000,
+    }), Date.now() + 60000).run();
+    const grant = await createPlaybackToken(env, user, id);
+    const path = surface === 'player' ? `/api/player/media/555?platform=netease&id=${id}&grant=${grant}&quality=high`
+      : `/api/song/${grant}/555.mp3?playlist=${id}${surface === 'hls' ? '&hls=1' : ''}`;
+    const tasks = [];
+    const response = await worker.fetch(new Request('https://music.example.test' + path), env, { waitUntil(task) { tasks.push(task); } });
+    assert.equal(response.status, surface === 'redirect' ? 302 : 200);
+    await response.arrayBuffer(); await Promise.all(tasks);
+    const event = env.sqlite.prepare('SELECT duration_ms,surface FROM playback_events WHERE user_id=?').get(user.id);
+    assert.equal(event.duration_ms, 200000);
+    assert.equal(event.surface, surface);
+  }
+  const totals = env.sqlite.prepare('SELECT plays,duration_ms,known_duration_plays FROM playback_totals').get();
+  assert.deepEqual({ ...totals }, { plays: 3, duration_ms: 600000, known_duration_plays: 3 });
+});
+
 test('playlist generation resolves the link in a single request', async t => {
   const env = testEnv();
   t.after(() => env.sqlite.close());
@@ -652,10 +721,16 @@ test('playlist generation resolves the link in a single request', async t => {
   assert.equal(response.status, 200);
   assert.equal(body.data.playlist.name, 'Test list');
   assert.equal(body.data.playlist.songCount, 1);
+  assert.equal(body.data.playlist.totalCount, 1);
+  assert.equal(body.data.playlist.includedCount, 1);
+  assert.equal(body.data.playlist.partialReason, null);
   assert.equal(body.data.default, 'lite');
   assert.match(body.data.url,
     /^https:\/\/music\.example\.test\/api\/playlist\/m3u8\/[^/]+\/123456\/stream\.m3u8$/);
   assert.equal(body.data.urls[0].url, body.data.url);
+  const grant = new URL(body.data.url).pathname.split('/')[4];
+  const payload = JSON.parse(Buffer.from(grant.split('.')[0], 'base64url').toString());
+  assert.equal(body.data.expiresAt, payload.e * 1000);
 });
 
 test('shed mode rejects new sessions while issued links keep playing', async t => {
@@ -719,4 +794,236 @@ test('telemetry is optional, sampled and never breaks a request', async () => {
   assert.equal(routeKey('/api/qq/playlist/m3u8/x/1/stream.m3u8'), 'playlist.stream');
   assert.equal(routeKey('/api/player/resolve/555'), 'player.resolve');
   assert.equal(routeKey('/unknown'), 'other');
+});
+
+test('unsupported Cookie logins cannot replace an existing QQ, Kugou or Kuwo account', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  t.mock.method(globalThis, 'fetch', async () => { assert.fail('forged cookies must not reach upstream'); });
+  for (const [platform, cookie] of [
+    ['qq', 'uin=9001; qm_keyst=fake'], ['kugou', 'userid=9001; token=fake'], ['kuwo', 'userid=9001; sid=fake'],
+  ]) {
+    const { token, userId } = await createSession(env, platform, { userId: '9001', nickname: 'Original' }, 'original-cookie');
+    const original = env.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    const grant = await createPlaybackToken(env, original, '123');
+    const response = await worker.fetch(new Request(`https://music.example.test/api/${platform}/auth/login/cookie`, {
+      method: 'POST', body: JSON.stringify({ cookie }),
+    }), env, { waitUntil() {} });
+    assert.equal(response.status, 405, platform);
+    assert.equal((await response.json()).success, false);
+    assert.deepEqual(env.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(userId), original);
+    const request = new Request('https://music.example.test/', { headers: { [`x-${platform}-token`]: token } });
+    assert.equal((await getSessionUser(env, request, platform)).id, userId);
+    assert.equal((await getPlaybackUser(env, grant, platform, '123')).id, userId);
+  }
+});
+
+test('QQ sessions require registered QR confirmation and matching server-returned identity', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const ctx = { waitUntil() {} };
+  const key = 'trusted-qr-key';
+  const register = () => env.DB.prepare('INSERT INTO qr_sessions(platform, key_hash, expires_at_ms) VALUES (?, ?, ?)')
+    .bind('qq', keyHash, Date.now() + 60000).run();
+  const keyHash = await sha256Hex(key);
+  let result = { code: 0, cookie: 'uin=9001; qm_keyst=server-key', uin: '9001', nickname: 'QR nickname' };
+  let polls = 0;
+  t.mock.method(qqmusic, 'checkQRCode', async () => { polls++; return result; });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('profile temporarily unavailable'); });
+  const call = () => worker.fetch(new Request(`https://music.example.test/api/qq/auth/qrcode/check?key=${key}`), env, ctx);
+  assert.equal((await call()).status, 400);
+  assert.equal(polls, 0, 'unregistered QR keys never reach provider');
+  await register();
+  const response = await call();
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.data.user.userId, '9001');
+  assert.equal(body.data.user.nickname, 'QR nickname');
+  const before = env.sqlite.prepare('SELECT * FROM users').all();
+  assert.equal((await call()).status, 400, 'consumed QR cannot create another session');
+  for (const invalid of [
+    { ...result, uin: '9002' }, { ...result, cookie: 'uin=9001; skey=only-pt-cookie' }, { ...result, uin: '' },
+  ]) {
+    result = invalid;
+    await register();
+    assert.equal((await call()).status, 401);
+    assert.deepEqual(env.sqlite.prepare('SELECT * FROM users').all(), before);
+  }
+});
+
+test('QQ Worker login traverses the real redirect exchange and rejects incomplete or unsafe music callbacks', async t => {
+  for (const scenario of ['success', 'unsafe', 'http-error', 'missing-key', 'wrong-identity']) {
+    const env = testEnv(); t.after(() => env.sqlite.close());
+    const original = await createSession(env, 'qq', { userId: '9001', nickname: 'Before' }, 'uin=9001; qm_keyst=old');
+    const before = env.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(original.userId);
+    const key = `qr-${scenario}`;
+    await env.DB.prepare('INSERT INTO qr_sessions(platform,key_hash,expires_at_ms) VALUES(?,?,?)')
+      .bind('qq', await sha256Hex(key), Date.now() + 60000).run();
+    let callbackVisited = false;
+    t.mock.method(globalThis, 'fetch', async (input, options) => {
+      const url = new URL(input);
+      if (url.pathname === '/ptqrlogin') return new Response(
+        "ptuiCB('0','0','https://ssl.ptlogin2.graph.qq.com/check_sig?uin=9001','0','登录成功','QR User')", {
+          headers: { 'set-cookie': 'uin=9001; Domain=.qq.com; Path=/; Secure' },
+        });
+      if (url.pathname === '/check_sig') return new Response(null, { status: 302, headers: {
+        location: 'https://graph.qq.com/oauth2.0/login_jump', 'set-cookie': 'p_skey=graph; Domain=.graph.qq.com; Path=/',
+      } });
+      if (url.pathname === '/oauth2.0/login_jump') return new Response('ready');
+      if (url.pathname === '/oauth2.0/authorize') return new Response(null, { status: 302, headers: {
+        location: scenario === 'unsafe' ? 'https://evil.test/steal' : 'https://y.qq.com/cgi-bin/musicu.fcg?code=fixture',
+      } });
+      if (url.hostname === 'y.qq.com') {
+        callbackVisited = true;
+        assert.equal(options.redirect, 'manual');
+        assert.match(options.headers.Cookie, /uin=9001/);
+        assert.doesNotMatch(options.headers.Cookie, /p_skey/);
+        const headers = new Headers();
+        if (scenario !== 'missing-key') headers.append('set-cookie', 'qm_keyst=music; Domain=.y.qq.com; Path=/; Secure');
+        if (scenario === 'wrong-identity') headers.append('set-cookie', 'uin=9002; Domain=.y.qq.com; Path=/; Secure');
+        return new Response('callback', { status: scenario === 'http-error' ? 503 : 200, headers });
+      }
+      if (url.hostname === 'u.y.qq.com') return Response.json({ code: 0, req_0: { code: 0, data: {
+        code: 0, map_userinfo: { '9001': { uin: 9001, nick: 'Verified profile' } },
+      } } });
+      assert.fail(`unexpected request outside authorization chain: ${url.hostname}`);
+    });
+    const response = await worker.fetch(new Request(`https://music.example.test/api/qq/auth/qrcode/check?key=${key}`), env, { waitUntil() {} });
+    assert.equal(response.status, scenario === 'success' ? 200 : 401, scenario);
+    assert.equal(callbackVisited, scenario !== 'unsafe');
+    if (scenario === 'success') {
+      const body = await response.json();
+      assert.equal(body.data.user.userId, '9001');
+      const user = await getSessionUser(env, new Request('https://music.example.test/', { headers: { 'x-qq-token': body.data.token } }), 'qq');
+      assert.equal(qqmusic.extractMusicKey(await decryptCookie(env, user)), 'music');
+    } else {
+      assert.deepEqual(env.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(original.userId), before);
+    }
+  }
+});
+
+test('the shared limiter caps writes after rejection and resets at the next minute', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const request = new Request('https://music.example.test/', { headers: { 'cf-connecting-ip': '192.0.2.1' } });
+  const before = env.sqlite.prepare('SELECT total_changes() AS count').get().count;
+  const results = await Promise.all(Array.from({ length: 50 }, () => rateLimited(env, request, 'auth-test', 12, { now: 60000 })));
+  assert.equal(results.filter(limited => !limited).length, 12);
+  assert.equal(env.sqlite.prepare('SELECT hits FROM rate_limits').get().hits, 12);
+  assert.equal(env.sqlite.prepare('SELECT total_changes() AS count').get().count - before, 12);
+  assert.equal(await rateLimited(env, request, 'auth-test', 12, { now: 120000 }), false);
+});
+
+test('all parsing and player control routes consume one shared budget before touching upstream', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const { user, token } = await signedInUser(env, 'netease', '1001');
+  await seedPlaylist(env, user, '654321');
+  const now = Math.floor(Date.now() / 60000) * 60000 + 1000;
+  t.mock.method(Date, 'now', () => now);
+  let upstream = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    upstream++;
+    return Response.json({ code: 200, data: [{ url: 'https://m1.music.126.net/a.mp3', br: 128000, type: 'mp3' }] });
+  });
+  const pending = [], ctx = { waitUntil(promise) { pending.push(promise); } };
+  const routes = [
+    ['/api/playlist/parse?url=654321'], ['/api/playlist/url?id=654321'],
+    ['/api/playlist/generate', { method: 'POST', body: JSON.stringify({ url: '654321' }) }],
+    ['/api/player/playlist?id=654321'], ['/api/player/resolve/555?id=654321'],
+  ];
+  const call = ([path, init = {}]) => worker.fetch(new Request(`https://music.example.test${path}`, {
+    ...init, headers: { 'x-token': token, 'cf-connecting-ip': '192.0.2.2' },
+  }), env, ctx);
+  for (let index = 0; index < 30; index++) assert.equal((await call(routes[index % routes.length])).status, 200);
+  const callsAtLimit = upstream;
+  for (const route of routes) {
+    const response = await call(route);
+    assert.equal(response.status, 429, route[0]);
+    assert.equal(response.headers.get('retry-after'), '59');
+  }
+  assert.equal(upstream, callsAtLimit);
+  assert.equal(env.sqlite.prepare("SELECT hits FROM rate_limits WHERE scope = 'netease:parse'").get().hits, 30);
+  await Promise.all(pending);
+});
+
+test('shed rejects every new player entry while valid grants can resolve and stream', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const { user, token } = await signedInUser(env, 'netease', '1001');
+  await seedPlaylist(env, user, '456789');
+  const grant = await createPlaybackToken(env, user, '456789');
+  env.DEGRADE_MODE = 'shed';
+  let fetches = 0;
+  t.mock.method(globalThis, 'fetch', async input => {
+    fetches++;
+    return String(input).includes('music.163.com')
+      ? Response.json({ code: 200, data: [{ url: 'https://m1.music.126.net/a.mp3', br: 128000, type: 'mp3' }] })
+      : new Response('audio', { headers: { 'content-length': '5', 'content-type': 'audio/mpeg' } });
+  });
+  const pending = [], ctx = { waitUntil(promise) { pending.push(promise); } };
+  const call = (path, suffix = '') => worker.fetch(new Request(`https://music.example.test/api/player/${path}?id=456789${suffix}`, {
+    headers: { 'x-token': token },
+  }), env, ctx);
+  for (const path of ['playlist', 'resolve/555', 'media/555', 'cover/555']) {
+    const response = await call(path);
+    assert.equal(response.status, 503, path);
+    assert.ok(Number(response.headers.get('retry-after')) > 0);
+  }
+  assert.equal(fetches, 0);
+  assert.equal((await call('playlist', `&grant=${grant}`)).status, 200);
+  assert.equal((await call('resolve/555', `&grant=${grant}`)).status, 200);
+  const media = await call('media/555', `&grant=${grant}`);
+  assert.equal(media.status, 200);
+  assert.equal(await media.text(), 'audio');
+  await Promise.all(pending);
+});
+
+test('forced refreshes coalesce in flight, have a shared cooldown, and recover after rejection or failure', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const { user } = await signedInUser(env, 'netease', '1001');
+  let now = Math.floor(Date.now() / 10000) * 10000 + 100;
+  t.mock.method(Date, 'now', () => now);
+  let fetches = 0, release, started;
+  const fetched = new Promise(resolve => { started = resolve; });
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetches++; started();
+    await new Promise(resolve => { release = resolve; });
+    return Response.json({ code: 200, data: [{ url: 'https://m1.music.126.net/a.mp3', br: 128000, type: 'mp3' }] });
+  });
+  const first = resolvePlayerSource(env, user, '555', 'low', true);
+  await fetched;
+  const second = resolvePlayerSource(env, user, '555', 'low', true);
+  release();
+  assert.equal((await first).url, (await second).url);
+  assert.equal(fetches, 1);
+  await assert.rejects(resolvePlayerSource(env, user, '555', 'low', true), error => error.status === 429 && error.retryAfter === 10);
+  assert.equal(fetches, 1);
+  // 第二个绑定对象模拟另一个 isolate，同一 D1 仍执行刷新额度。
+  const secondEnv = { ...env, DB: { prepare: sql => env.DB.prepare(sql) } };
+  await assert.rejects(resolvePlayerSource(secondEnv, user, '555', 'low', true), error => error.status === 429);
+  now += 10000;
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('upstream offline'); });
+  await assert.rejects(resolvePlayerSource(env, user, '555', 'low', true), /upstream offline/);
+  await assert.rejects(resolvePlayerSource(env, user, '555', 'low', true), error => error.status === 429);
+  now += 10000;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 200, data: [
+    { url: 'https://m1.music.126.net/b.mp3', br: 128000, type: 'mp3' },
+  ] }));
+  assert.equal((await resolvePlayerSource(env, user, '555', 'low', true)).url, 'https://m1.music.126.net/b.mp3');
+});
+
+test('a forced refresh overlapping a normal cache hit still fetches a new source', async t => {
+  const env = testEnv(); t.after(() => env.sqlite.close());
+  const { user } = await signedInUser(env, 'netease', '1001');
+  const cacheKey = await sha256Hex([user.platform, user.id, '555', 'low'].join(':'));
+  await env.DB.prepare('INSERT INTO song_sources(cache_key, source_json, expires_at_ms) VALUES (?, ?, ?)')
+    .bind(cacheKey, JSON.stringify({ url: 'https://m1.music.126.net/cached.mp3' }), Date.now() + 60000).run();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return Response.json({ code: 200, data: [{ url: 'https://m1.music.126.net/fresh.mp3', br: 128000, type: 'mp3' }] });
+  });
+  const normal = resolvePlayerSource(env, user, '555', 'low');
+  const refreshed = resolvePlayerSource(env, user, '555', 'low', true);
+  const duplicate = resolvePlayerSource(env, user, '555', 'low', true);
+  assert.equal((await normal).url, 'https://m1.music.126.net/cached.mp3');
+  assert.equal((await refreshed).url, 'https://m1.music.126.net/fresh.mp3');
+  assert.equal((await duplicate).url, 'https://m1.music.126.net/fresh.mp3');
+  assert.equal(calls, 1);
 });

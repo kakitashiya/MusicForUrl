@@ -26,15 +26,17 @@ export default defineConfig({
         { text: '加载、封面与缓存', link: '/guide/performance' },
       ] },
       { text: '部署与技术', items: [
-        { text: '两种部署方式', link: '/guide/deployment' },
+        { text: 'Cloudflare 部署', link: '/guide/deployment' },
         { text: 'R2 与 Cloudflare 选型', link: '/guide/architecture' },
         { text: '官网自动发布', link: '/guide/website' },
       ] },
       { text: '仓库同步文档', items: [
         { text: '项目 README', link: '/generated/readme' },
         { text: 'Cloudflare 部署记录', link: '/generated/cloudflare' },
-        { text: '自有服务器与 Docker', link: '/generated/server' },
         { text: '统一动画配置', link: '/generated/animation' },
+      ] },
+      { text: '冻结版本', items: [
+        { text: 'Node.js / Docker 原始文档', link: 'https://github.com/znc15/MusicForUrl/blob/f3830c4/README.node-docker.md' },
       ] },
     ],
     search: { provider: 'local' },

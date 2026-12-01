@@ -6,6 +6,8 @@ import type { Platform, QualityId, ThemeName } from './types';
 export const STORAGE_KEYS = {
   token: 'token',
   qqToken: 'qqToken',
+  kugouToken: 'kugouToken',
+  kuwoToken: 'kuwoToken',
   theme: 'theme',
   generatorPlatform: 'generatorPlatform',
   personalPlatformTab: 'personalPlatformTab',
@@ -14,8 +16,6 @@ export const STORAGE_KEYS = {
   playerMuted: 'mfu:player-muted',
   sidebarCollapsed: 'mfu:sidebar-collapsed',
   accounts: 'mfu:accounts',
-  kugouToken: 'kugouToken',
-  kuwoToken: 'kuwoToken',
 } as const;
 
 // 保留旧版网易云 / QQ 键；新平台必须独立，不能回退到网易云令牌。

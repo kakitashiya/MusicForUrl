@@ -10,6 +10,8 @@ import { adapter, parsePlaylistId, validPlaylistId, validSongId } from '../src/p
 import { PLATFORMS, capabilityMatrix, guestUser, platformFromPath } from '../src/platforms.js';
 import { routeKey } from '../src/telemetry.js';
 import { readSiteStats, refreshSiteStats } from '../src/stats.js';
+import { recordPlayback } from '../src/playback-history.js';
+import { upstreamRequest } from '../src/upstream/request.js';
 
 const KUGOU_HASH = 'F460C7B867DCC5F49A0FB9574954CFD7';
 const KUGOU_320 = 'EEE71C794B070253D4A51EF8D14FA42F';
@@ -96,6 +98,22 @@ test('playlist and song ID shapes are validated per platform', () => {
   assert.ok(!validSongId('F460C7B', 'kugou'));
   assert.ok(validSongId('293781643', 'kuwo'));
   assert.ok(!validPlaylistId(KUGOU_HASH, 'kuwo'));
+});
+
+test('Netease playlist hash routes resolve without accepting other hash pages', () => {
+  for (const input of [
+    'https://music.163.com/#/playlist?id=123456',
+    'https://music.163.com/?from=share#/playlist?id=123456&userid=1001',
+    'https://music.163.com/#/playlist/123456',
+    '  https://music.163.com/#/playlist?id=123456  ',
+  ]) {
+    assert.equal(parsePlaylistId(input, 'netease'), '123456', input);
+  }
+  for (const route of ['/song?id=123456', '/album?id=123456', '/playlist_detail?id=123456',
+    '/playlist?id=invalid', '/playlist?id=123456789012345678901']) {
+    assert.equal(parsePlaylistId(`https://music.163.com/#${route}`, 'netease'), null, route);
+  }
+  assert.equal(parsePlaylistId('https://music.163.com/#/playlist?id=123456', 'qq'), null);
 });
 
 test('capability matrix declares the account boundary for every platform', () => {
@@ -290,6 +308,9 @@ test('guest platforms serve a full generate → m3u8 → segment chain without a
   assert.equal(segment.status, 302);
   assert.equal(segment.headers.get('location'), 'https://fs.kgimg.com/a.mp3');
   await Promise.all(pending);
+  assert.equal(env.sqlite.prepare('SELECT plays FROM playback_totals').get().plays, 1);
+  assert.equal(env.sqlite.prepare('SELECT redirect_plays FROM playback_totals').get().redirect_plays, 1);
+  assert.equal(env.sqlite.prepare('SELECT user_id FROM playback_events').get().user_id, null);
 
   // 游客没有 users 行，播放记录不会写进 play_stats，但解析数与签发链接数都会累加
   assert.equal(env.sqlite.prepare('SELECT COUNT(*) AS total FROM play_stats').get().total, 0);
@@ -445,7 +466,7 @@ test('kuwo password and SMS login map upstream cookies into a session', async t 
   assert.equal(bodies.at(-1).tm, 'TM1');
 });
 
-test('site stats are aggregated from play history and account count', async t => {
+test('site stats combine permanent admitted requests, recent catalog and account count', async t => {
   const env = testEnv(); t.after(() => env.sqlite.close());
   const now = Date.now();
   const user = await env.DB.prepare(`
@@ -453,10 +474,10 @@ test('site stats are aggregated from play history and account count', async t =>
       token_hash, token_expires_at_ms, created_at_ms, last_login_at_ms)
     VALUES ('netease', '1001', '', '', 0, '', 'h', ?, ?, ?) RETURNING id
   `).bind(now + 1000, now, now).first();
-  await env.DB.prepare(`
-    INSERT INTO play_stats (user_id, playlist_id, song_id, song_name, artist, duration_ms, play_count, last_played_at_ms)
-    VALUES (?, '1', 'a', 'A', '', 200000, 3, ?), (?, '2', 'b', 'B', '', 100000, 1, ?)
-  `).bind(user.id, now, user.id, now).run();
+  for (let i = 2; i >= 0; i--) {
+    await recordPlayback(env, user.id, '1', { id: 'a', name: 'A', duration: 200 }, now - i * 300001);
+  }
+  await recordPlayback(env, user.id, '2', { id: 'b', name: 'B', duration: 100 }, now);
 
   const stats = await readSiteStats(env);
   assert.equal(stats.plays, 4);
@@ -481,4 +502,56 @@ test('telemetry classifies every platform prefix', () => {
   assert.equal(routeKey('/api/kugou/song/t/hash.mp3'), 'song.segment');
   assert.equal(routeKey('/api/stats'), 'stats');
   assert.equal(routeKey('/api/unknown'), 'other');
+});
+
+test('upstream deadlines include stalled response bodies and cancel the reader', async t => {
+  let cancelled = false;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.ok(options.signal instanceof AbortSignal);
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{')); },
+      cancel() { cancelled = true; },
+    }));
+  });
+  await assert.rejects(upstreamRequest('https://example.test/', {}, { timeoutMs: 10 }),
+    error => error.status === 504 && /超时/.test(error.message));
+  assert.equal(cancelled, true);
+});
+
+test('upstream body limits measure actual bytes and preserve valid responses and cookies', async t => {
+  let cancelled = 0;
+  let response;
+  t.mock.method(globalThis, 'fetch', async () => response);
+  for (const declared of [undefined, '1', '100']) {
+    response = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(17)); },
+      cancel() { cancelled++; },
+    }), { headers: declared ? { 'content-length': declared } : {} });
+    await assert.rejects(upstreamRequest('https://example.test/', {}, { maxBytes: 16 }), error => error.status === 502);
+  }
+  assert.equal(cancelled, 3);
+  response = new Response('{"ok":true}', { headers: { 'set-cookie': 'anon=fixture; Path=/', 'content-type': 'application/json' } });
+  const valid = await upstreamRequest('https://example.test/');
+  assert.deepEqual(await valid.json(), { ok: true });
+  assert.match(valid.headers.get('set-cookie'), /anon=fixture/);
+  response = new Response(new ReadableStream({ cancel() { cancelled++; } }), { headers: { 'set-cookie': 'anon=header-only' } });
+  const headerOnly = await upstreamRequest('https://example.test/', {}, { headersOnly: true });
+  assert.equal(headerOnly.body, null);
+  assert.equal(cancelled, 4);
+});
+
+test('upstream calls respect a caller deadline without retrying login operations', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', (_url, options) => {
+    calls++;
+    return new Promise((_resolve, reject) => {
+      if (options.signal.aborted) reject(options.signal.reason);
+      else options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+    });
+  });
+  const controller = new AbortController();
+  const pending = upstreamRequest('https://example.test/login', { method: 'POST', signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, error => error.status === 504);
+  assert.equal(calls, 1);
 });

@@ -17,7 +17,7 @@ export class ApiError extends Error {
   }
 }
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: string;
   body?: unknown;
   token?: string;
@@ -78,17 +78,17 @@ const query = (params: Record<string, string | number | undefined>) => {
 };
 
 export const api = {
-  authStatus(platform: Platform): Promise<AuthStatus> {
-    return request<{ data: AuthStatus }>(apiPath(platform, '/auth/status'), platform)
+  authStatus(platform: Platform, options: RequestOptions = {}): Promise<AuthStatus> {
+    return request<{ data: AuthStatus }>(apiPath(platform, '/auth/status'), platform, options)
       .then(result => result.data);
   },
-  logout(platform: Platform): Promise<void> {
-    return request(apiPath(platform, '/auth/logout'), platform, { method: 'POST', body: {} })
+  logout(platform: Platform, token?: string): Promise<void> {
+    return request(apiPath(platform, '/auth/logout'), platform, { method: 'POST', body: {}, token })
       .then(() => undefined);
   },
 
-  qrcode(platform: Platform) {
-    return request<{ data: { key: string; qrimg: string } }>(apiPath(platform, '/auth/qrcode'), platform)
+  qrcode(platform: Platform, signal?: AbortSignal) {
+    return request<{ data: { key: string; qrimg: string } }>(apiPath(platform, '/auth/qrcode'), platform, { signal })
       .then(result => result.data);
   },
   qrcodeCheck(platform: Platform, key: string, signal?: AbortSignal) {
@@ -96,90 +96,90 @@ export const api = {
       apiPath(platform, `/auth/qrcode/check${query({ key })}`), platform, { signal },
     );
   },
-  sendCaptcha(platform: Platform, phone: string) {
+  sendCaptcha(platform: Platform, phone: string, signal?: AbortSignal) {
     return request<{ success: boolean; message: string }>(
-      apiPath(platform, '/auth/captcha/send'), platform, { method: 'POST', body: { phone } },
+      apiPath(platform, '/auth/captcha/send'), platform, { method: 'POST', body: { phone }, signal },
     );
   },
-  loginCaptcha(platform: Platform, phone: string, captcha: string) {
+  loginCaptcha(platform: Platform, phone: string, captcha: string, signal?: AbortSignal) {
     return request<{ data: { token: string; user: AccountUser } }>(
-      apiPath(platform, '/auth/login/captcha'), platform, { method: 'POST', body: { phone, captcha } },
+      apiPath(platform, '/auth/login/captcha'), platform, { method: 'POST', body: { phone, captcha }, signal },
     ).then(result => result.data);
   },
-  loginPassword(platform: Platform, phone: string, password: string) {
+  loginPassword(platform: Platform, phone: string, password: string, signal?: AbortSignal) {
     return request<{ data: { token: string; user: AccountUser } }>(
-      apiPath(platform, '/auth/login/password'), platform, { method: 'POST', body: { phone, password } },
+      apiPath(platform, '/auth/login/password'), platform, { method: 'POST', body: { phone, password }, signal },
     ).then(result => result.data);
   },
-  loginCookie(platform: Platform, cookie: string) {
+  loginCookie(platform: Platform, cookie: string, signal?: AbortSignal) {
     return request<{ data: { token: string; user: AccountUser } }>(
-      apiPath(platform, '/auth/login/cookie'), platform, { method: 'POST', body: { cookie } },
+      apiPath(platform, '/auth/login/cookie'), platform, { method: 'POST', body: { cookie }, signal },
     ).then(result => result.data);
   },
 
   // 酷我：账号密码 / 手机短信。图形验证码的 token 与 cookie 必须原样带回。
-  authCaptcha(platform: Platform) {
+  authCaptcha(platform: Platform, signal?: AbortSignal) {
     return request<{ data: { img: string; token: string; cookie: string } }>(
-      apiPath(platform, '/auth/captcha'), platform,
+      apiPath(platform, '/auth/captcha'), platform, { signal },
     ).then(result => result.data);
   },
   loginByPassword(platform: Platform, payload: {
     uname: string; password: string; verifyCode: string; verifyCodeToken: string; cookie: string;
-  }) {
+  }, signal?: AbortSignal) {
     return request<{ data: { token: string; user: AccountUser } }>(
-      apiPath(platform, '/auth/login/password'), platform, { method: 'POST', body: payload },
+      apiPath(platform, '/auth/login/password'), platform, { method: 'POST', body: payload, signal },
     ).then(result => result.data);
   },
   sendLoginSms(platform: Platform, payload: {
     mobile: string; verifyCode: string; verifyCodeToken: string; cookie: string;
-  }) {
+  }, signal?: AbortSignal) {
     return request<{ data: { tm: string } }>(
-      apiPath(platform, '/auth/sms/send'), platform, { method: 'POST', body: payload },
+      apiPath(platform, '/auth/sms/send'), platform, { method: 'POST', body: payload, signal },
     ).then(result => result.data);
   },
   loginBySms(platform: Platform, payload: {
     mobile: string; verifyCode: string; smsCode: string; tm: string; cookie: string;
-  }) {
+  }, signal?: AbortSignal) {
     return request<{ data: { token: string; user: AccountUser } }>(
-      apiPath(platform, '/auth/login/sms'), platform, { method: 'POST', body: payload },
+      apiPath(platform, '/auth/login/sms'), platform, { method: 'POST', body: payload, signal },
     ).then(result => result.data);
   },
 
   // 一次请求完成解析 → 取歌单 → 签发链接，替代连续的 /parse + /url
-  generate(platform: Platform, url: string): Promise<GeneratedLink> {
+  generate(platform: Platform, url: string, options: RequestOptions = {}): Promise<GeneratedLink> {
     return request<{ data: GeneratedLink }>(
-      apiPath(platform, '/playlist/generate'), platform, { method: 'POST', body: { url } },
+      apiPath(platform, '/playlist/generate'), platform, { ...options, method: 'POST', body: { url } },
     ).then(result => result.data);
   },
 
-  userPlaylists(platform: Platform, offset: number, limit: number): Promise<Paged<PlaylistSummary>> {
+  userPlaylists(platform: Platform, offset: number, limit: number, options: RequestOptions = {}): Promise<Paged<PlaylistSummary>> {
     return request<{ data: PlaylistSummary[]; total: number }>(
-      apiPath(platform, `/playlist/user${query({ offset, limit })}`), platform,
+      apiPath(platform, `/playlist/user${query({ offset, limit })}`), platform, options,
     );
   },
-  favorites(platform: Platform, offset: number, limit: number): Promise<Paged<FavoriteItem>> {
+  favorites(platform: Platform, offset: number, limit: number, options: RequestOptions = {}): Promise<Paged<FavoriteItem>> {
     return request<{ data: FavoriteItem[]; total: number }>(
-      apiPath(platform, `/favorites${query({ offset, limit })}`), platform,
+      apiPath(platform, `/favorites${query({ offset, limit })}`), platform, options,
     );
   },
-  favoriteCheck(platform: Platform, playlistId: string) {
+  favoriteCheck(platform: Platform, playlistId: string, options: RequestOptions = {}) {
     return request<{ data: { favorited: boolean } }>(
-      apiPath(platform, `/favorites/check/${playlistId}`), platform,
+      apiPath(platform, `/favorites/check/${playlistId}`), platform, options,
     ).then(result => result.data.favorited);
   },
-  addFavorite(platform: Platform, item: { playlistId: string; playlistName: string; playlistCover: string }) {
-    return request(apiPath(platform, '/favorites'), platform, { method: 'POST', body: item });
+  addFavorite(platform: Platform, item: { playlistId: string; playlistName: string; playlistCover: string }, token?: string) {
+    return request(apiPath(platform, '/favorites'), platform, { method: 'POST', body: item, token });
   },
-  removeFavorite(platform: Platform, playlistId: string) {
-    return request(apiPath(platform, `/favorites/${playlistId}`), platform, { method: 'DELETE' });
+  removeFavorite(platform: Platform, playlistId: string, token?: string) {
+    return request(apiPath(platform, `/favorites/${playlistId}`), platform, { method: 'DELETE', token });
   },
-  recent(platform: Platform, offset: number, limit: number): Promise<Paged<HistoryItem>> {
+  recent(platform: Platform, offset: number, limit: number, options: RequestOptions = {}): Promise<Paged<HistoryItem>> {
     return request<{ data: HistoryItem[]; total: number }>(
-      apiPath(platform, `/history/recent${query({ offset, limit })}`), platform,
+      apiPath(platform, `/history/recent${query({ offset, limit })}`), platform, options,
     );
   },
-  top(platform: Platform, limit: number): Promise<TopSong[]> {
-    return request<{ data: TopSong[] }>(apiPath(platform, `/history/top${query({ limit })}`), platform)
+  top(platform: Platform, limit: number, options: RequestOptions = {}): Promise<TopSong[]> {
+    return request<{ data: TopSong[] }>(apiPath(platform, `/history/top${query({ limit })}`), platform, options)
       .then(result => result.data);
   },
 
@@ -189,6 +189,12 @@ export const api = {
   },
   stats(): Promise<SiteStats> {
     return request<{ data: SiteStats }>('/api/stats', 'netease').then(result => result.data);
+  },
+  statsTop(): Promise<{
+    data: Array<TopSong & { platform: Platform }>;
+    stale?: boolean; updatedAt?: number; windowDays: number; startedAt?: number; since?: number;
+  }> {
+    return request('/api/stats/top', 'netease');
   },
   playerPlaylist(platform: Platform, playlistId: string, grant = '', signal?: AbortSignal): Promise<PlayerPlaylist> {
     return request<{ data: PlayerPlaylist }>(
@@ -219,7 +225,9 @@ export function parseStreamUrl(value: string): { platform: Platform; playlistId:
   const match = url.pathname.match(/^\/api\/(qq|kugou|kuwo)?\/?playlist\/m3u8\/([^/]+)\/(\d{1,20})\/stream\.m3u8$/);
   if (!match) return null;
   const platform = (match[1] ?? 'netease') as Platform;
-  return { platform, grant: decodeURIComponent(match[2]), playlistId: match[3] };
+  try {
+    return { platform, grant: decodeURIComponent(match[2]), playlistId: match[3] };
+  } catch { return null; }
 }
 
 export { platformInfo };

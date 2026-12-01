@@ -1,34 +1,33 @@
-# 部署方式与前端版本
+# Cloudflare 部署
 
-## 前端与发布目录
+`master` 是后续维护入口，推荐使用 Workers Static Assets + D1，按需启用私有 R2。已有 Pages 项目也可以使用下方的 Functions 兼容入口。
 
-| 部署路径 | 发布内容 | 状态 |
-| --- | --- | --- |
-| Workers Static Assets | `web/` 构建为 `web/dist`，Worker 同时处理 API | React 主线，推荐 |
-| Node.js / Docker | `server.js` 提供 `public/` | 冻结的旧前端 |
-| Cloudflare Pages Functions | `web/dist` + 仓库根目录 `functions/` | React 前端，现有 Pages 项目无需迁移平台 |
-| GitHub Pages | `website/.vitepress/dist` | 仅项目文档站，不运行音乐 API |
+Node.js / Docker 版本保存在 `node`。其运行命令、SQLite 与 FFmpeg 配置见[冻结基线 f3830c4 的原始文档](https://github.com/znc15/MusicForUrl/blob/f3830c4/README.node-docker.md)。
 
-## 后端兼容范围
+## 安装依赖与本地运行
 
-| 能力 | Workers / Pages Functions | 自有 Node.js / Docker |
-| --- | --- | --- |
-| 登录、歌单、收藏、账号管理 | D1 + AES-GCM | SQLite + 原有加密模块 |
-| 网页音质选择、封面、队列 | MP3 档位 | MP3 / FLAC，取决于浏览器 |
-| 私有音频缓存 | R2 绑定 | 可选本地磁盘缓存 |
-| 轻量音频 M3U8 | Packed Audio | 保留旧输出接口 |
-| FFmpeg HLS / MP4 | 无 | 安装 FFmpeg 后使用 |
-| 历史清理 | Worker Cron（Pages 需另配维护 Worker） | Node 进程内清理 |
+需要 Node.js 24+。在 Cloudflare 工作副本根目录执行：
 
-共享 `/api/player/*`、音质策略和流式代理，前端通过 `/capabilities` 自动识别环境。两种数据库、加密密钥和播放签名不能直接互换，迁移需重新登录或单独编写受控数据迁移。
+```sh
+npm --prefix web ci
+npm --prefix cloudflare ci
+cp cloudflare/.dev.vars.example cloudflare/.dev.vars
+```
+
+将 `cloudflare/.dev.vars` 中的 `ENCRYPTION_KEY` 换成至少 32 字符的独立随机密钥，然后初始化本地数据库并启动：
+
+```sh
+npm --prefix cloudflare run db:local
+npm run dev
+```
+
+根目录提供统一入口：`npm test` 运行基础模块、Worker、数据库迁移与前端状态机回归，`npm run check` 检查前端类型，`npm run build` 输出 `web/dist`。根目录无需单独安装依赖。
 
 ## 推荐：Workers + D1（可选 R2）
 
-在 `cloudflare/` 执行，Node.js 24+：
+完成依赖安装后，在 `cloudflare/` 执行：
 
 ```sh
-npm --prefix ../web ci
-npm ci
 npx wrangler login
 npx wrangler d1 create music-for-url
 ```
@@ -56,11 +55,21 @@ npm run build:assets
 npx wrangler deploy --secrets-file .dev.vars.production
 ```
 
-直接调用 Wrangler 不会触发 npm 的 `predeploy`，因此首次发布必须显式构建 `web/dist`。之后使用 `npm run deploy` 会自动构建并保留已有 Secret。完整说明见 [Cloudflare 仓库文档](../generated/cloudflare)。已有数据库升级先备份 D1，再按实际结构选择该文档中所需的迁移，不能把新库初始化替代旧库迁移；已有密钥不应随更新轮换。
+直接调用 Wrangler 不会触发 npm 的 `predeploy`，因此首次发布必须显式构建 `web/dist`。之后使用 `npm run deploy` 会自动构建并保留已有 Secret。完整说明见 [Cloudflare 仓库文档](../generated/cloudflare)。已有密钥随更新保留。
+
+### 旧数据库升级
+
+1. 保存 D1 数据库导出或 Time Travel bookmark。
+2. 在 `cloudflare/` 运行 `npm run db:migrate -- --remote`，完成四平台约束和历史表的统一升级。
+3. 命令成功后再发布 Worker，并检查登录、收藏和历史。重复迁移会返回 `Already applied`。
+
+原 `db:remote`、backfill、stats、qr npm 命令均调用同一版本化入口；已有账号和关联数据保留。详细回填与回滚方式见 [数据库升级说明](../generated/cloudflare#播放历史与保留)。
+
+首次上线本次认证补丁时，建议安排 QQ、酷狗和酷我的已有会话重新登录，以清理旧 Cookie 入口曾签发的会话；执行前备份，保留账号及收藏、历史数据。
 
 ## 现有 Pages 项目接入 React
 
-保留现有 Pages 项目、域名、D1 数据库与 `ENCRYPTION_KEY`，不用新建资源或迁到 Workers。根目录 `functions/[[path]].js` 复用 `cloudflare/src/index.js`，负责同源 `/api/*`；React 前端发布 `web/dist`，不是旧版 `public/`，也不是文档站 `website/.vitepress/dist`。
+保留现有 Pages 项目、域名、D1 数据库与 `ENCRYPTION_KEY`，不用新建资源或迁到 Workers。根目录 `functions/[[path]].js` 复用 `cloudflare/src/index.js`，负责同源 `/api/*`；React 前端发布 `web/dist`；`website/.vitepress/dist` 用于 GitHub 文档站。
 
 ### Git 构建设置
 
@@ -82,28 +91,18 @@ npx wrangler deploy --secrets-file .dev.vars.production
 
 - 确认 Pages 的 `DB` 仍绑定原数据库，保留原 `ENCRYPTION_KEY` Secret，不重新生成或提交密钥。
 - `AUDIO_CACHE` / `AUDIO_CACHE_ENABLED` 沿用原有设置；R2 不使用时不需要新建桶。不要为切换 UI 改其他绑定或权限。
-- `cloudflare/wrangler.pages.jsonc` 是**显式 CLI 示例**，不是可直接覆盖生产的配置：项目名和 D1 ID 需要核实，不能保留占位 ID 部署。Git 根目录不存在默认 Wrangler 配置时，使用 Dashboard 的既有绑定。不要假定嵌套的自定义文件会自动接管控制台设置。
+- `cloudflare/wrangler.pages.jsonc` 是**显式 CLI 示例**：部署前核实项目名和 D1 ID，替换占位值。Git 根目录不存在默认 Wrangler 配置时，使用 Dashboard 的既有绑定。不要假定嵌套的自定义文件会自动接管控制台设置。
 - 若选择显式 `--config cloudflare/wrangler.pages.jsonc` 的 CLI 发布，必须先核对其项目名、DB、可选 R2 与现有项目一致；输出相对该配置为 `../web/dist`。本指南不建议为了切 UI 顺便切换配置管理来源。
-- 先只读确认实际表结构：`users.platform` 必须允许四平台、`qr_sessions` 允许酷狗、`play_stats` 有 `duration_ms`、存在 `site_stats`。旧库不能靠重跑 `CREATE TABLE IF NOT EXISTS` 放宽 CHECK。仅对确认缺失项安排备份与相应迁移，**不要盲跑全部迁移**；新库/已升级库不需要重复迁移。
+- 先只读确认实际表结构：`users.platform` 允许四平台、`qr_sessions` 允许酷狗、`play_stats` 有 `duration_ms`、存在 `site_stats`。保存原 D1 备份后，核对显式迁移配置的 `DB.database_id` 与 Pages Dashboard 的原绑定一致，再在 `cloudflare/` 运行 `npm run db:migrate -- --remote --config "<已核实配置的绝对路径>" --database DB`。该配置仅指定迁移目标，Pages 发布继续沿用原有配置管理方式；默认 Worker 配置可能指向其他库。统一入口会检查并升级，已记录该版本的库返回 `Already applied`。
 
-Pages 不会自动执行 Worker 的 `scheduled`。既有维护任务应保留；若尚无清理任务，另行规划维护 Worker，不应为本次前端接入自动创建资源。也不要运行 `npm --prefix cloudflare run deploy`，那会部署独立 Worker，而不是现有 Pages。
+Pages 不会自动执行 Worker 的 `scheduled`。既有维护任务应保留；若尚无清理任务，另行规划维护 Worker，不应为本次前端接入自动创建资源。也不要运行 `npm --prefix cloudflare run deploy`，该命令会部署独立 Worker。
 
 ### 发布验收与回退
 
 先在使用独立测试绑定的预览环境验证；没有隔离绑定时，不用真实登录/写入来测试生产库。检查：首页 HTML 引用 `/assets/*.js` 模块而非 `/js/main.js`；首页和 `/accounts` 有四平台；`/user` 仍只显示支持个人音乐库的网易云与 QQ（酷狗/酷我暂不支持个人歌单库）；直接刷新 `/user`、`/accounts` 正常；`/api/health` 与 `/api/player/capabilities` 返回 JSON 而非 HTML。再在获授权后验证登录、生成、播放和退出。
 
-发布失败可回退到原 Pages 部署，不切换数据库或密钥。数据库迁移须单独备份和审核，不能把回退旧前端当作数据库回滚。相关数据库步骤见 [Cloudflare 文档](../generated/cloudflare)。
+发布失败可回退到原 Pages 部署，不切换数据库或密钥。数据库迁移须单独备份和审核，数据库恢复应使用迁移前备份或 Time Travel 书签。相关数据库步骤见 [Cloudflare 文档](../generated/cloudflare)。
 
-## 自有服务器
-
-Node.js / Docker 直接提供冻结的 `public/` 界面，不需要构建 `web/dist`。在仓库根目录执行：
-
-```sh
-npm ci
-cp env.example .env
-npm start
-```
-
-设置独立 `ENCRYPTION_KEY`、`PORT`，可选 `DATA_DIR`、`AUDIO_CACHE_ENABLED=true`、`PLAYER_CACHE_DIR` 和 `MUSIC_QUALITY`。持久化 SQLite、缓存目录并备份密钥。网页逐首 MP3 / FLAC 预览不依赖 FFmpeg，旧 HLS / MP4 仍需安装 FFmpeg。Docker 命令见 [服务器部署说明](../generated/server)。
+## 发布验证
 
 发布后检查 `/api/health`、`/api/player/capabilities`，再使用真实账号测试登录、低 / 高音质、封面、拖动进度与退出撤销。R2 缓存可先关闭用于排障。

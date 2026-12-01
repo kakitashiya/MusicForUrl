@@ -12,11 +12,13 @@
 // 免费额度约束：读歌单最多 2 次子请求（引导 + 接口），解析音源 1 次。
 
 import { captcha, checkLoginStatus, loginByPassword, loginBySms, sendSms } from './kuwo-login.js';
+import { upstreamRequest } from './request.js';
 
 const WEB_ORIGIN = 'https://www.kuwo.cn';
 const ANTI_ORIGIN = 'http://antiserver.kuwo.cn';
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TOKEN_COOKIE = /^(kw_token|Hm_Iuvt_[A-Za-z0-9]+)$/;
+const PLAYLIST_TRACK_LIMIT = 1000;
 
 class KuwoError extends Error {
   constructor(message, status = 502) {
@@ -58,7 +60,8 @@ async function session(env) {
   const configured = String(env?.KUWO_COOKIE || '').trim();
   if (configured) return configured;
 
-  const response = await fetch(`${WEB_ORIGIN}/`, { headers: headers({ accept: 'text/html' }), redirect: 'follow' });
+  const response = await upstreamRequest(`${WEB_ORIGIN}/`,
+    { headers: headers({ accept: 'text/html' }), redirect: 'follow' }, { headersOnly: true });
   const pairs = cookiePairs(setCookies(response));
   const name = [...pairs.keys()].find((key) => TOKEN_COOKIE.test(key));
   if (!name) return '';
@@ -77,9 +80,9 @@ function csrfOf(cookie) {
 
 async function playlistApi(env, playlistId, cookie) {
   const query = new URLSearchParams({
-    pid: String(playlistId), pn: '1', rn: '1000', httpsStatus: '1',
+    pid: String(playlistId), pn: '1', rn: String(PLAYLIST_TRACK_LIMIT), httpsStatus: '1',
   });
-  const response = await fetch(`${WEB_ORIGIN}/api/www/playlist/playListInfo?${query}`, {
+  const response = await upstreamRequest(`${WEB_ORIGIN}/api/www/playlist/playListInfo?${query}`, {
     headers: headers({
       referer: `${WEB_ORIGIN}/playlist_detail/${playlistId}`,
       ...(cookie ? { cookie, csrf: csrfOf(cookie) } : {}),
@@ -129,12 +132,17 @@ async function getPlaylistDetail(playlistId, _cookie, env) {
     tracks.push(track);
   }
   if (!tracks.length) throw new KuwoError('这个酷我歌单里没有可播放的歌曲', 404);
+  const totalCount = Math.max(Number(data.total) || 0, tracks.length);
 
   return {
     id: String(playlistId),
     name: String(data.name || '').trim() || `酷我歌单 ${playlistId}`,
     cover: coverUrl(data.pic),
-    songCount: Number(data.total) || tracks.length,
+    songCount: totalCount,
+    totalCount,
+    includedCount: tracks.length,
+    partialReason: tracks.length >= totalCount ? null
+      : list.length >= PLAYLIST_TRACK_LIMIT ? 'platform_limit' : 'missing_tracks',
     tracks,
   };
 }
@@ -146,7 +154,7 @@ async function convertUrl(songId, br) {
   const query = new URLSearchParams({
     type: 'convert_url', rid: `MUSIC_${songId}`, format: 'mp3', br, response: 'url',
   });
-  const response = await fetch(`${ANTI_ORIGIN}/anti.s?${query}`, { headers: headers() });
+  const response = await upstreamRequest(`${ANTI_ORIGIN}/anti.s?${query}`, { headers: headers() }, { maxBytes: 16384 });
   if (!response.ok) return '';
   const text = (await response.text()).trim();
   return /^https?:\/\//i.test(text) ? text : '';
